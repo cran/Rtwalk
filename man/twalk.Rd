@@ -14,7 +14,8 @@ twalk(
   show_progress = TRUE,
   thin = 1,
   control = twalk_control(),
-  ...
+  ...,
+  cluster = NULL
 )
 }
 \arguments{
@@ -44,7 +45,9 @@ supplied as matrices in \code{x0} and \code{xp0}.}
 If \code{NULL} (default), it will attempt to use all available cores minus one.
 Each chain receives its own random-number stream derived from R's current
 random state, so calling \code{set.seed()} before \code{twalk()} makes results
-reproducible, and the results do not depend on \code{n_cores}.}
+reproducible, and the results do not depend on \code{n_cores}. Starting the
+worker processes takes around a second, so for a cheap target and a short
+run \code{n_cores = 1} is usually faster.}
 
 \item{show_progress}{Logical; whether to display progress bars and status
 messages. Defaults to \code{TRUE}.}
@@ -56,6 +59,16 @@ All iterations are still run.}
 The defaults are those recommended by Christen & Fox (2010).}
 
 \item{...}{Additional arguments to be passed to the \code{log_posterior} function.}
+
+\item{cluster}{Optional cluster created by \code{\link[parallel:makeCluster]{parallel::makeCluster()}}. If
+supplied, the chains run on it (and \code{n_cores} is ignored), and it is left
+open, so that a session that calls the sampler repeatedly pays the cost of
+starting the workers only once. Remember to close it with
+\code{\link[parallel:stopCluster]{parallel::stopCluster()}}. It is used only when there is more than one
+chain (a single chain always runs in this session), and it must be named
+in full, since it comes after \code{...}. The objects that the workers need to
+evaluate \code{log_posterior} are sent for the run and removed afterwards, so
+they do not overwrite what you keep in the workers' global environment.}
 }
 \value{
 An object of class \code{twalk}, a list containing:
@@ -84,6 +97,10 @@ each of the Traverse, Walk, Blow, and Hop kernels.}
 \item{n_evaluations}{The number of successful log-posterior evaluations.}
 \item{n_errors, first_error}{The number of evaluations that raised an error
 and the first error message.}
+\item{elapsed}{Running time of the sampler in seconds (wall-clock time of
+the whole call for multi-chain runs). It is used by
+\code{\link[=twalk_efficiency]{twalk_efficiency()}} and is \code{NA} for continued runs of objects
+created by older versions.}
 \item{final_state}{For single-chain results, the final points and their
 log posterior values, used by \code{\link[=twalk_continue]{twalk_continue()}}.}
 \item{control}{The \code{\link[=twalk_control]{twalk_control()}} settings used.}

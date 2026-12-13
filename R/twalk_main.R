@@ -207,6 +207,12 @@ print.twalk_control <- function(x, ...) {
   if (length(extra_args) == 0L) {
     return(log_posterior)
   }
+  if (.is_native_target(log_posterior)) {
+    stop(
+      "A native target (`twalk_native()`) cannot take extra arguments: ",
+      "put the data inside the C++ object.", call. = FALSE
+    )
+  }
 
   bind_arguments <- function(...) {
     force(log_posterior)
@@ -227,7 +233,10 @@ print.twalk_control <- function(x, ...) {
 # points when already known (continuation and parallel runs).
 .run_chain <- function(eval_fun, x0, xp0, n_iter, thin, control,
                        show_progress = FALSE, lp0 = NULL,
-                       progress_label = NULL) {
+                       progress_label = NULL, thin_offset = NULL) {
+  # Iterations already run in earlier blocks of this chain, modulo 	hin, so
+  # that a continued chain keeps the thinning grid of one long run.
+  if (is.null(thin_offset)) thin_offset <- 0L
   n_dim <- length(x0)
   param_names <- names(x0)
   names(xp0) <- param_names
@@ -258,7 +267,8 @@ print.twalk_control <- function(x, ...) {
     store_companion = control$store_companion,
     names = param_names,
     penalty_prob = penalty$prob,
-    penalty_kappa = penalty$kappa
+    penalty_kappa = penalty$kappa,
+    offset = as.integer(thin_offset)
   )
 
   if (show_progress) {
@@ -275,6 +285,7 @@ print.twalk_control <- function(x, ...) {
   n_errors <- 0L
   first_error <- NULL
   interrupted <- FALSE
+  start_time <- proc.time()[["elapsed"]]
 
   while (engine$iter() < n_iter) {
     outcome <- tryCatch(
@@ -305,6 +316,7 @@ print.twalk_control <- function(x, ...) {
     }
   }
 
+  elapsed <- proc.time()[["elapsed"]] - start_time
   res <- engine$result()
   iterations <- res$iter
 
@@ -341,9 +353,11 @@ print.twalk_control <- function(x, ...) {
       n_errors = n_errors,
       first_error = first_error,
       interrupted = interrupted,
+      elapsed = elapsed,
       final_state = list(
         x = res$x, xp = res$xp,
-        log_x = res$lp_x, log_xp = res$lp_xp
+        log_x = res$lp_x, log_xp = res$lp_xp,
+        thin_offset = (thin_offset + iterations) %% thin
       ),
       control = control
     ),
@@ -438,7 +452,8 @@ print.twalk_control <- function(x, ...) {
       thin = thin,
       control = control,
       show_progress = FALSE,
-      lp0 = spec$lp0
+      lp0 = spec$lp0,
+      thin_offset = spec$thin_offset
     )
   )
 }
@@ -498,10 +513,55 @@ print.twalk_control <- function(x, ...) {
 }
 # nocov end
 
+.check_cluster <- function(cluster) {
+  if (!is.null(cluster) && !inherits(cluster, "cluster")) {
+    stop("`cluster` must be NULL or a cluster created by `parallel::makeCluster()`.",
+         call. = FALSE)
+  }
+  invisible(cluster)
+}
+
+# Number of worker processes requested for a run. A supplied cluster fixes
+# it; otherwise `n_cores` (default: all available cores minus one) is used.
+.cores_to_use <- function(n_chains, n_cores, cluster) {
+  if (!is.null(cluster)) return(min(n_chains, length(cluster)))
+  if (is.null(n_cores)) {
+    n_cores <- max(1L, .detect_available_cores() - 1L)
+  }
+  min(n_chains, n_cores)
+}
+
+# On a cluster that belongs to the user, objects exported to the workers'
+# global environment for one run must not be left behind (or overwrite what
+# the user had there): they are stashed before and put back after the run.
+# Both functions run on the workers and use nothing from the package.
+.stash_worker_globals <- function(names) {
+  g <- globalenv()
+  present <- names[vapply(names, exists, logical(1), envir = g, inherits = FALSE)]
+  assign(".Rtwalk_stash", mget(present, envir = g), envir = g)
+  invisible(NULL)
+}
+
+.restore_worker_globals <- function(names) {
+  g <- globalenv()
+  stash <- get0(".Rtwalk_stash", envir = g, inherits = FALSE)
+  rm(list = intersect(names, ls(g, all.names = TRUE)), envir = g)
+  for (n in names(stash)) assign(n, stash[[n]], envir = g)
+  if (exists(".Rtwalk_stash", envir = g, inherits = FALSE)) {
+    rm(".Rtwalk_stash", envir = g)
+  }
+  invisible(NULL)
+}
+
 .run_chains_parallel <- function(specs, log_posterior, extra_args,
-                                 n_iter, thin, control, n_cores) {
-  cl <- parallel::makeCluster(n_cores)
-  on.exit(parallel::stopCluster(cl), add = TRUE)
+                                 n_iter, thin, control, n_cores,
+                                 cluster = NULL) {
+  if (is.null(cluster)) {
+    cl <- parallel::makeCluster(n_cores)
+    on.exit(parallel::stopCluster(cl), add = TRUE)
+  } else {
+    cl <- cluster
+  }
 
   setup <- .setup_worker
   environment(setup) <- globalenv()
@@ -509,6 +569,14 @@ print.twalk_control <- function(x, ...) {
 
   dependencies <- .collect_dependencies(log_posterior)
   if (length(dependencies) > 0L) {
+    if (!is.null(cluster)) {
+      stash <- .stash_worker_globals
+      restore <- .restore_worker_globals
+      environment(stash) <- environment(restore) <- globalenv()
+      exported <- names(dependencies)
+      parallel::clusterCall(cl, stash, exported)
+      on.exit(parallel::clusterCall(cl, restore, exported), add = TRUE)
+    }
     parallel::clusterExport(
       cl,
       varlist = names(dependencies),
@@ -567,6 +635,9 @@ print.twalk_control <- function(x, ...) {
       n_errors = sum(vapply(results, `[[`, numeric(1), "n_errors")),
       first_error = if (length(errors) > 0L) errors[[1L]],
       interrupted = any(vapply(results, `[[`, logical(1), "interrupted")),
+      elapsed = sum(vapply(results, function(r) {
+        if (is.null(r$elapsed)) NA_real_ else r$elapsed
+      }, numeric(1))),
       control = results[[1L]]$control,
       individual_chains = results
     ),
@@ -604,7 +675,7 @@ print.twalk_control <- function(x, ...) {
 # Shared driver for twalk() and twalk_continue().
 .twalk_run <- function(log_posterior, extra_args, starts, n_iter, thin,
                        control, n_chains, n_cores, show_progress,
-                       chain_labels = TRUE) {
+                       chain_labels = TRUE, cluster = NULL) {
   eval_fun <- .make_log_posterior(log_posterior, extra_args)
 
   if (n_chains == 1L) {
@@ -614,7 +685,8 @@ print.twalk_control <- function(x, ...) {
     }
     result <- .run_chain(
       eval_fun, spec$x0, spec$xp0, n_iter, thin, control,
-      show_progress = show_progress, lp0 = spec$lp0
+      show_progress = show_progress, lp0 = spec$lp0,
+      thin_offset = spec$thin_offset
     )
     if (show_progress) {
       message(sprintf("\nAcceptance rate: %.2f%%", result$acceptance_rate * 100))
@@ -643,17 +715,25 @@ print.twalk_control <- function(x, ...) {
     }
   }
 
+  run_start <- proc.time()[["elapsed"]]
   seeds <- .chain_seeds(n_chains)
   specs <- lapply(seq_len(n_chains), function(i) {
     c(starts[[i]], list(seed = seeds[[i]]))
   })
 
-  if (is.null(n_cores)) {
-    n_cores <- max(1L, .detect_available_cores() - 1L)
-  }
-  n_cores_used <- min(n_chains, n_cores)
+  n_cores_used <- .cores_to_use(n_chains, n_cores, cluster)
+  # A supplied cluster is used for several chains even if it has one worker.
+  use_workers <- if (is.null(cluster)) n_cores_used > 1L else n_chains > 1L
 
-  if (n_cores_used == 1L) {
+  if (use_workers && .is_native_target(log_posterior)) {
+    if (show_progress) {
+      message("A native C++ target cannot be sent to worker processes; ",
+              "the chains run one after the other in this session.")
+    }
+    use_workers <- FALSE
+  }
+
+  if (!use_workers) {
     if (show_progress) {
       message(sprintf("--- Running t-walk sequentially (%d chains on 1 core) ---", n_chains))
     }
@@ -664,6 +744,7 @@ print.twalk_control <- function(x, ...) {
         .run_chain(
           eval_fun, spec$x0, spec$xp0, n_iter, thin, control,
           show_progress = show_progress, lp0 = spec$lp0,
+          thin_offset = spec$thin_offset,
           progress_label = if (show_progress) sprintf("Chain %d of %d", i, n_chains)
         )
       )
@@ -677,7 +758,8 @@ print.twalk_control <- function(x, ...) {
       message("Distributing work among cores...")
     }
     results <- .run_chains_parallel(
-      specs, log_posterior, extra_args, n_iter, thin, control, n_cores_used
+      specs, log_posterior, extra_args, n_iter, thin, control, n_cores_used,
+      cluster = cluster
     )
     if (show_progress) {
       message("Chains completed. Combining results...")
@@ -685,6 +767,9 @@ print.twalk_control <- function(x, ...) {
   }
 
   combined <- .combine_chains(results)
+  # Wall-clock time of the whole run (including starting the workers), not
+  # the sum over chains.
+  combined$elapsed <- proc.time()[["elapsed"]] - run_start
   if (show_progress) {
     message(sprintf("\nMean acceptance rate across chains: %.2f%%", combined$acceptance_rate * 100))
     message(sprintf("Mean actual move rate across chains: %.2f%%", combined$move_rate * 100))
@@ -738,7 +823,18 @@ print.twalk_control <- function(x, ...) {
 #'   If `NULL` (default), it will attempt to use all available cores minus one.
 #'   Each chain receives its own random-number stream derived from R's current
 #'   random state, so calling `set.seed()` before `twalk()` makes results
-#'   reproducible, and the results do not depend on `n_cores`.
+#'   reproducible, and the results do not depend on `n_cores`. Starting the
+#'   worker processes takes around a second, so for a cheap target and a short
+#'   run `n_cores = 1` is usually faster.
+#' @param cluster Optional cluster created by [parallel::makeCluster()]. If
+#'   supplied, the chains run on it (and `n_cores` is ignored), and it is left
+#'   open, so that a session that calls the sampler repeatedly pays the cost of
+#'   starting the workers only once. Remember to close it with
+#'   [parallel::stopCluster()]. It is used only when there is more than one
+#'   chain (a single chain always runs in this session), and it must be named
+#'   in full, since it comes after `...`. The objects that the workers need to
+#'   evaluate `log_posterior` are sent for the run and removed afterwards, so
+#'   they do not overwrite what you keep in the workers' global environment.
 #' @param show_progress Logical; whether to display progress bars and status
 #'   messages. Defaults to `TRUE`.
 #' @param thin Positive integer; only every `thin`-th iteration is stored.
@@ -773,6 +869,10 @@ print.twalk_control <- function(x, ...) {
 #' \item{n_evaluations}{The number of successful log-posterior evaluations.}
 #' \item{n_errors, first_error}{The number of evaluations that raised an error
 #'       and the first error message.}
+#' \item{elapsed}{Running time of the sampler in seconds (wall-clock time of
+#'       the whole call for multi-chain runs). It is used by
+#'       [twalk_efficiency()] and is `NA` for continued runs of objects
+#'       created by older versions.}
 #' \item{final_state}{For single-chain results, the final points and their
 #'       log posterior values, used by [twalk_continue()].}
 #' \item{control}{The [twalk_control()] settings used.}
@@ -835,11 +935,12 @@ print.twalk_control <- function(x, ...) {
 #' }
 twalk <- function(log_posterior, n_iter, x0, xp0,
                   n_chains = 1, n_cores = NULL, show_progress = TRUE,
-                  thin = 1, control = twalk_control(), ...) {
+                  thin = 1, control = twalk_control(), ..., cluster = NULL) {
 
   if (!is.function(log_posterior)) {
     stop("`log_posterior` must be a function.", call. = FALSE)
   }
+  .check_cluster(cluster)
 
   if (!.is_positive_integer(n_iter)) {
     stop("`n_iter` must be a positive integer.", call. = FALSE)
@@ -906,7 +1007,8 @@ twalk <- function(log_posterior, n_iter, x0, xp0,
     control = control,
     n_chains = n_chains,
     n_cores = n_cores,
-    show_progress = show_progress
+    show_progress = show_progress,
+    cluster = cluster
   )
 }
 
@@ -928,7 +1030,8 @@ twalk <- function(log_posterior, n_iter, x0, xp0,
     list(
       x0 = state$x,
       xp0 = state$xp,
-      lp0 = c(state$log_x, state$log_xp)
+      lp0 = c(state$log_x, state$log_xp),
+      thin_offset = state$thin_offset
     )
   })
 }
@@ -961,7 +1064,15 @@ twalk <- function(log_posterior, n_iter, x0, xp0,
   new$total_iterations <- iterations
   new$n_evaluations <- old$n_evaluations + new$n_evaluations
   new$n_errors <- old$n_errors + new$n_errors
+  if (!is.null(old$first_error)) new$first_error <- old$first_error
+  new$elapsed <- .add_elapsed(old$elapsed, new$elapsed)
   new
+}
+
+# Total running time of a continued run; unknown (NA) for objects created
+# before running times were recorded.
+.add_elapsed <- function(a, b) {
+  if (is.null(a) || is.null(b)) NA_real_ else a + b
 }
 
 #' Continue a t-walk run
@@ -977,6 +1088,8 @@ twalk <- function(log_posterior, n_iter, x0, xp0,
 #' @param show_progress Logical; whether to display progress information.
 #' @param append Logical; if `TRUE` (default), the new iterations are appended
 #'   to those in `object`. If `FALSE`, only the new iterations are returned.
+#' @param cluster Optional cluster to run multi-chain results on (see
+#'   [twalk()]).
 #' @param ... Additional arguments passed to `log_posterior`.
 #'
 #' @return An object of class `twalk`.
@@ -990,13 +1103,15 @@ twalk <- function(log_posterior, n_iter, x0, xp0,
 #' fit$n_iter
 #' @export
 twalk_continue <- function(object, log_posterior, n_iter, n_cores = NULL,
-                           show_progress = TRUE, append = TRUE, ...) {
+                           show_progress = TRUE, append = TRUE, ...,
+                           cluster = NULL) {
   if (!inherits(object, "twalk")) {
     stop("`object` must be a `twalk` result.", call. = FALSE)
   }
   if (!is.function(log_posterior)) {
     stop("`log_posterior` must be a function.", call. = FALSE)
   }
+  .check_cluster(cluster)
   if (!.is_positive_integer(n_iter)) {
     stop("`n_iter` must be a positive integer.", call. = FALSE)
   }
@@ -1025,7 +1140,8 @@ twalk_continue <- function(object, log_posterior, n_iter, n_cores = NULL,
     control = control,
     n_chains = n_chains,
     n_cores = if (is.null(n_cores)) NULL else as.integer(n_cores),
-    show_progress = show_progress
+    show_progress = show_progress,
+    cluster = cluster
   )
 
   if (!append) {
@@ -1037,7 +1153,9 @@ twalk_continue <- function(object, log_posterior, n_iter, n_cores = NULL,
   }
 
   chains <- Map(.append_chain, object$individual_chains, new$individual_chains)
-  .combine_chains(chains)
+  combined <- .combine_chains(chains)
+  combined$elapsed <- .add_elapsed(object$elapsed, new$elapsed)
+  combined
 }
 
 #' Perform a single t-walk transition
